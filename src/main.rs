@@ -478,6 +478,7 @@ fn main() -> eframe::Result<()> {
             .with_max_inner_size([280.0, 250.0])
             .with_resizable(false),
         ..Default::default()
+        
     };
 
     eframe::run_native(
