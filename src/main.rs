@@ -472,6 +472,7 @@ impl eframe::App for MeuApp {
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([280.0, 250.0])
             .with_max_inner_size([280.0, 250.0])
