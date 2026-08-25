@@ -1,0 +1,16 @@
+[package]
+name = "pendrive_virtual"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.36.1"
+rfd = "0.17.2"
+crossbeam-channel = "0.5.16"
+
+[profile.release]
+opt-level = 3       # Otimização máxima de performance
+lto = true          # Link-Time Optimization (remove código não utilizado entre crates)
+codegen-units = 1   # Melhora a otimização global em troca de compilação um pouco mais lenta
+panic = "abort"     # Remove tabelas de unwinding de pânico
+strip = true        # Remove todos os símbolos de debug automaticamente
