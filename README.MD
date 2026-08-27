@@ -1,118 +1,81 @@
+# 📖 Pendrive Virtual
 
-# Pendrive Virtual
+## 1. Visão Geral
 
-O **Pendrive Virtual** é uma aplicação gráfica para Linux desenvolvida em **Rust** que permite emular unidades de armazenamento USB em massa (*USB Mass Storage*) utilizando o framework de **USB Gadget** do kernel Linux via `ConfigFS`. A ferramenta possibilita criar imagens de disco formatadas em EXT4, gerenciar múltiplos discos virtuais simultâneos (Multi-LUN) e detectar montagens ativas no sistema.
+O **Pendrive Virtual** é uma aplicação para Linux desenvolvida em **Rust** (com interface em **eframe / egui**) que cria e emula unidades USB de armazenamento em massa (*Mass Storage Gadget*) diretamente em nível de kernel via **ConfigFS** e **dummy_hcd**.
 
----
+O sistema permite:
 
-## 1. Visão Geral da Arquitetura
-
-O sistema é dividido em três camadas fundamentais:
-
-* **Interface Gráfica (GUI):** Construída com `eframe`/`egui`, operando em modo não bloqueante.
-* **Comunicação Concorrente:** Mensageria assíncrona baseada em canais MPMC com o crate `crossbeam_channel`.
-* **Mecanismo de Emulação e Privilégios:** Scripts inline executados via `pkexec` que interagem diretamente com o subsistema `/sys/kernel/config/usb_gadget/` do kernel Linux.
+* Criar imagens de disco formatadas em **EXT4** pré-alocadas de diferentes tamanhos (de 512 MB a 64 GB).
+* Conectar múltiplas imagens ao mesmo tempo como unidades independentes (**Multi-LUN / Multi-Drive**).
+* Montar, sincronizar e desmontar dinamicamente as unidades em tempo de execução sem travamento da interface.
 
 ---
 
-## 2. Dependências do Sistema e do Projeto
+## 2. Requisitos e Dependências do Sistema
 
-### Dependências do Linux
+### Módulos do Kernel Linux
 
-* **Polkit (`pkexec`):** Para elevação de privilégios gráficos.
-* **Módulos do Kernel:** `dummy_hcd` e `libcomposite` (responsáveis pela emulação de controladora USB virtual).
-* **Utilitários de Disco:** `fallocate`, `mkfs.ext4`.
+* `dummy_hcd` (emulador de controladora USB Host/Device)
+* `libcomposite` e `configfs` (configuração dinâmica de USB Gadgets)
 
-### Dependências no `Cargo.toml`
+### Utilitários do Sistema
 
-```toml
-[package]
-name = "pendrive_virtual"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-eframe = "0.29"
-rfd = "0.15"
-crossbeam-channel = "0.5"
-
-```
+* `pkexec` (Polkit) para elevação pontual de privilégios de administrador.
+* `fallocate` (alocação rápida de espaço em disco).
+* `mkfs.ext4` (formatação de sistema de arquivos EXT4).
 
 ---
 
-## 3. Funcionalidades Principais
+## 3. Manual de Utilização da Interface
 
-### A. Criação de Novas Imagens EXT4
+### 3.1. Criando um Novo Pendrive Virtual
 
-* Aloca espaço em disco de forma rápida utilizando o utilitário `fallocate`.
-* Formata a imagem criada diretamente no formato `ext4` via `mkfs.ext4 -F`.
-* Suporta seleção de tamanhos predefinidos: **512M, 1G, 2G, 4G, 8G, 16G, 32G e 64G**.
-* Integração com seletor de arquivos gráfico (`rfd::FileDialog`).
-
-### B. Emulação Multi-LUN (Várias Imagens Simultâneas)
-
-* Permite adicionar arquivos de imagem (`.img`, `.iso`, `.bin`).
-
-
-* Cada imagem é mapeada para uma Unidade Lógica (**LUN**) separada (`lun.0`, `lun.1`, etc.) sob uma única função de armazenamento em massa `mass_storage.usb0`.
-
-
-* Todas as LUNs são exportadas sob o mesmo dispositivo USB virtual (`idVendor: 0x1d6b`, `idProduct: 0x0104`).
-
-
-
-### C. Detecção Automática na Inicialização
-
-* Ao abrir o aplicativo, o diretório `/sys/kernel/config/usb_gadget/pendrive/functions/mass_storage.usb0/` é inspecionado.
-* O software lê os arquivos `file` de cada LUN ativa e carrega automaticamente as imagens montadas previamente para a interface gráfica.
-
-### D. Interface e Controle de Ciclo de Vida
-
-* **Desmontagem Individual:** Botão de remoção (❌) para cada LUN com sincronização dinâmica do gadget.
-* **Desmontagem Total:** Botão **⏏ Desmontar Tudo** sempre visível, acionado de forma segura.
-* **Feedback Visual:** Status de operação em tempo real com indicador de carregamento (spinner).
-* **Truncamento Inteligente:** Nomes de arquivos longos são truncados com reticências para manter o alinhamento da interface, enquanto o caminho completo fica disponível via *tooltip* (ao passar o mouse).
+1. No bloco superior **"Criar novo Pendrive"**, selecione o tamanho desejado no menu suspenso (*512M, 1G, 2G, 4G, 8G, 16G, 32G ou 64G*).
+2. Clique no botão **`💾 Criar`**.
+3. Na janela de diálogo que se abrir, escolha o diretório de destino e confirme o nome do arquivo (`.img`).
+4. Quando solicitado pelo sistema, insira sua senha de administrador (Polkit).
+5. O arquivo será criado via `fallocate` e formatado em `EXT4` automaticamente.
 
 ---
 
-## 4. Estrutura do Código-Fonte
+### 3.2. Conectando / Montando Imagens de Disco
 
-### Funções do Núcleo do Sistema
-
-| Função | Descrição |
-| --- | --- |
-| `executar_comando_root` | Encapsula chamadas de terminal via `pkexec sh -c` para ações que exigem `root`. |
-| `criar_imagem_ext4` | Executa `fallocate` e `mkfs.ext4` para criar arquivos de imagem formatados. |
-| `detectar_imagens_montadas` | Lê as entradas em `ConfigFS` para reconstruir a lista de unidades ativas no boot do app. |
-| `sincronizar_gadget` | Reconstrói a árvore de diretórios do gadget USB com as LUNs especificadas e reinicializa o UDC. |
-| `desmontar_tudo` | Desvincula o UDC e remove as definições do gadget em `/sys/kernel/config/usb_gadget/pendrive`. |
-| `truncar_nome` | Utilitário para limitar o tamanho dos nomes exibidos na UI. |
-
-### Fluxo de Mensagens Assíncronas (`AppMessage`)
-
-* `Status(String)`: Atualiza a mensagem da barra inferior.
-* `Error(String)`: Notifica erros críticos na interface em vermelho.
-* `ListUpdated(Vec<PathBuf>)`: Atualiza o vetor de imagens montadas e libera o bloqueio de operações (`is_busy = false`).
-* `Canceled`: Libera a UI caso um diálogo de arquivo seja cancelado pelo usuário.
-
-
+1. Clique no botão **`➕ Adicionar Imagem`**.
+2. Selecione qualquer arquivo de imagem compatível (`.img`, `.iso`, `.bin`).
+3. O software configurará uma nova **LUN** em `/sys/kernel/config/usb_gadget/pendrive` e acionará o driver `dummy_udc.0`.
+4. O sistema operacional reconhecerá a imagem como um pendrive USB real recém-plugado.
 
 ---
 
-## 5. Como Compilar e Executar
+### 3.3. Gerenciamento e Desmontagem
 
-1. Certifique-se de que o Rust e o Cargo estão instalados:
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+* **Desmontar uma unidade específica:** Na lista de **Unidades Ativas**, clique no botão **`❌`** ao lado do dispositivo desejado. O sistema reindexará as LUNs restantes automaticamente.
+* **Desmontar tudo:** Clique no botão **`⏏ Desmontar Tudo`** para desconectar todas as unidades e limpar o gadget USB no kernel.
 
-```
+---
 
+## 4. Arquitetura e Funcionamento Interno
 
-2. Compile e execute em modo release para melhor desempenho:
-```bash
-cargo run --release
+### 4.1. Concorrência e Interface Responsiva
 
-```
+* A GUI usa canais **MPSC assíncronos** (`crossbeam-channel`) para delegar a execução de comandos `pkexec` a threads secundárias (`thread::spawn`), garantindo que a tela nunca congele durante formatações ou operações do kernel.
 
+### 4.2. Estrutura do Gadget USB (ConfigFS)
 
-3. Ao adicionar ou remover unidades, o sistema solicitará a senha de autenticação via **Polkit** para aplicar as modificações no subsistema USB do kernel.
+A aplicação manipula o subsistema USB Gadget com os seguintes descritores padrão:
+
+* **Vendor ID (idVendor):** `0x1d6b` (Linux Foundation)
+* **Product ID (idProduct):** `0x0104` (Multifunction Composite Gadget)
+* **Product String:** `Virtual Multi-Drive`
+* **Função:** `mass_storage.usb0` com LUNs numeradas (`lun.0`, `lun.1`, ...), com flag `removable = 1`.
+
+---
+
+## 5. Diagnóstico de Problemas (Troubleshooting)
+
+| Sintoma / Erro | Possível Causa | Solução |
+| --- | --- | --- |
+| **"Falha ao invocar pkexec"** | O serviço Polkit ou um agente gráfico de autenticação não está em execução. | Inicie um agente de autenticação (ex: `polkit-gnome` ou `lxpolkit`). |
+| **"modprobe: FATAL: Module dummy_hcd not found"** | O módulo de emulação USB não está compilado na sua distribuição. | Instale o pacote de módulos extras do kernel ou ative `CONFIG_USB_DUMMY_HCD=m`. |
+| **Imagem não monta no explorador de arquivos** | O arquivo `.img` não possui partição ou sistema de arquivos reconhecido. | Utilize a ferramenta integrada para criar a imagem formatada em EXT4 ou formate-a manualmente. |
