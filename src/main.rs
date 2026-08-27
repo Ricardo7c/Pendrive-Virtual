@@ -11,7 +11,7 @@ enum AppMessage {
     Status(String),
     Error(String),
     ListUpdated(Vec<PathBuf>),
-    Canceled,
+    Canceled,   
 }
 
 // ==========================================
