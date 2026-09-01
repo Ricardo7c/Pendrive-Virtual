@@ -1,8 +1,13 @@
 [package]
-name = "pendrive_virtual"
-version = "0.1.0"
-edition = "2021"
+name = "pendrive-virtual"
+authors = ["Ricardo7c"]
+version = "3.0.0"
+edition = "2024"
+description = "Crie e monte pendrives virtuais no Linux usando USB Gadget"
+license = "MIT"
+repository = "https://github.com/Ricardo7c/Pendrive-Virtual"
 
 [dependencies]
 iced = "0.13"
 rfd = "0.15"
+notify = "6.1"
