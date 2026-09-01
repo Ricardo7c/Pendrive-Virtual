@@ -1,37 +1,78 @@
-use crossbeam_channel::{unbounded, Receiver, Sender};
-use eframe::egui;
+use iced::widget::{button, column, container, horizontal_space, pick_list, row, scrollable, text};
+use iced::{Alignment, Element, Length, Size, Task, Theme};
 use std::{
-    fs,
+    env, fs,
     path::{Path, PathBuf},
     process::Command,
-    thread,
 };
 
-enum AppMessage {
-    Status(String),
-    Error(String),
-    ListUpdated(Vec<PathBuf>),
-    Canceled,   
+// ==========================================
+// Estruturas de Dados e Comandos
+// ==========================================
+
+#[derive(Debug, Clone, PartialEq)]
+struct ImagemInfo {
+    caminho: PathBuf,
+    nome: String,
+    tamanho_real: String,
+    tamanho_virtual: String,
 }
 
-// ==========================================
-// Execução Privilegiada via Polkit (pkexec)
-// ==========================================
-
 fn executar_comando_root(script_inline: &str) -> Result<(), String> {
-    let status = Command::new("pkexec")
+    let output = Command::new("pkexec")
         .args(["sh", "-c", script_inline])
-        .status()
+        .output()
         .map_err(|e| format!("Falha ao invocar pkexec: {e}"))?;
 
-    if status.success() {
+    if output.status.success() {
         Ok(())
     } else {
-        Err(format!("Operação cancelada ou falhou (código: {status})"))
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        if msg.is_empty() {
+            Err(format!(
+                "Operacao cancelada ou falhou (codigo: {})",
+                output.status
+            ))
+        } else {
+            Err(format!("Erro ao executar: {msg}"))
+        }
     }
 }
 
-/// Cria e formata uma imagem EXT4 no caminho e tamanho especificados
+fn extrair_detalhes_imagem(caminho: &Path) -> (String, String) {
+    let output = Command::new("qemu-img")
+        .arg("info")
+        .arg(caminho)
+        .output();
+
+    let mut tam_real = "-".to_string();
+    let mut tam_virtual = "-".to_string();
+
+    if let Ok(out) = output {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for linha in stdout.lines() {
+                let linha = linha.trim();
+                if linha.starts_with("virtual size:") {
+                    let partes: Vec<&str> = linha.split(':').collect();
+                    if partes.len() > 1 {
+                        let valor = partes[1].trim();
+                        tam_virtual = valor.split('(').next().unwrap_or(valor).trim().to_string();
+                    }
+                } else if linha.starts_with("disk size:") {
+                    let partes: Vec<&str> = linha.split(':').collect();
+                    if partes.len() > 1 {
+                        tam_real = partes[1].trim().to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    (tam_real, tam_virtual)
+}
+
 fn criar_imagem_ext4(caminho: &PathBuf, tamanho: &str) -> Result<(), String> {
     let caminho_str = caminho.to_string_lossy();
     let cmd = format!(
@@ -43,7 +84,6 @@ fn criar_imagem_ext4(caminho: &PathBuf, tamanho: &str) -> Result<(), String> {
     executar_comando_root(&cmd)
 }
 
-/// Lê o estado atual do Gadget em ConfigFS para checar quais LUNs estão conectadas
 fn detectar_imagens_montadas() -> Vec<PathBuf> {
     let mut imagens = Vec::new();
     let funcs_path = Path::new("/sys/kernel/config/usb_gadget/pendrive/functions/mass_storage.usb0");
@@ -55,7 +95,6 @@ fn detectar_imagens_montadas() -> Vec<PathBuf> {
                 .filter(|e| e.file_name().to_string_lossy().starts_with("lun."))
                 .collect();
 
-            // Ordena as LUNs numericamente (lun.0, lun.1, etc.)
             luns.sort_by_key(|e| {
                 e.file_name()
                     .to_string_lossy()
@@ -71,7 +110,8 @@ fn detectar_imagens_montadas() -> Vec<PathBuf> {
                     if !img_path_str.is_empty() {
                         let path = PathBuf::from(img_path_str);
                         if path.exists() {
-                            imagens.push(path);
+                            let canonical = path.canonicalize().unwrap_or(path);
+                            imagens.push(canonical);
                         }
                     }
                 }
@@ -82,7 +122,45 @@ fn detectar_imagens_montadas() -> Vec<PathBuf> {
     imagens
 }
 
-/// Trunca uma string para um tamanho máximo de caracteres adicionando reticências
+fn listar_imagens_locais() -> Vec<ImagemInfo> {
+    let mut encontradas = Vec::new();
+    let base_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    if let Ok(entries) = fs::read_dir(base_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    let ext_lower = ext.to_lowercase();
+                    if matches!(ext_lower.as_str(), "img" | "iso" | "bin") {
+                        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                        let nome = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+
+                        let (tam_real, tam_virtual) = extrair_detalhes_imagem(&canonical);
+
+                        encontradas.push(ImagemInfo {
+                            caminho: canonical,
+                            nome,
+                            tamanho_real: tam_real,
+                            tamanho_virtual: tam_virtual,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    encontradas.sort_by(|a, b| a.nome.cmp(&b.nome));
+    encontradas
+}
+
 fn truncar_nome(nome: &str, max_len: usize) -> String {
     let mut chars = nome.chars();
     let truncated: String = chars.by_ref().take(max_len).collect();
@@ -93,13 +171,29 @@ fn truncar_nome(nome: &str, max_len: usize) -> String {
     }
 }
 
-/// Reconstrói o gadget USB com todas as imagens presentes na lista
+fn desmontar_tudo() -> Result<(), String> {
+    let cmd = r#"
+        GADGET="/sys/kernel/config/usb_gadget/pendrive"
+        if [ -d "$GADGET" ]; then
+            [ -e "$GADGET/UDC" ] && echo "" > "$GADGET/UDC"
+            [ -L "$GADGET/configs/c.1/mass_storage.usb0" ] && rm -f "$GADGET/configs/c.1/mass_storage.usb0"
+            rmdir "$GADGET/functions/mass_storage.usb0/lun."* 2>/dev/null || true
+            rmdir "$GADGET/functions/mass_storage.usb0" 2>/dev/null || true
+            rmdir "$GADGET/configs/c.1/strings/0x409" 2>/dev/null || true
+            rmdir "$GADGET/configs/c.1" 2>/dev/null || true
+            rmdir "$GADGET/strings/0x409" 2>/dev/null || true
+            rmdir "$GADGET" 2>/dev/null || true
+        fi
+    "#;
+
+    executar_comando_root(cmd)
+}
+
 fn sincronizar_gadget(imagens: &[PathBuf]) -> Result<(), String> {
     if imagens.is_empty() {
         return desmontar_tudo();
     }
 
-    // Valida e resolve todos os caminhos antes
     let mut resolved_paths = Vec::new();
     for img in imagens {
         let canonical = img
@@ -108,7 +202,6 @@ fn sincronizar_gadget(imagens: &[PathBuf]) -> Result<(), String> {
         resolved_paths.push(canonical.to_string_lossy().to_string());
     }
 
-    // Gera os comandos de criação de cada LUN
     let mut luns_script = String::new();
     for (i, path) in resolved_paths.iter().enumerate() {
         luns_script.push_str(&format!(
@@ -130,7 +223,6 @@ fn sincronizar_gadget(imagens: &[PathBuf]) -> Result<(), String> {
 
         GADGET="/sys/kernel/config/usb_gadget/pendrive"
 
-        # 1. Desmonta completamente a configuração anterior para forçar o host a reler os descritores
         if [ -d "$GADGET" ]; then
             [ -e "$GADGET/UDC" ] && echo "" > "$GADGET/UDC"
             [ -L "$GADGET/configs/c.1/mass_storage.usb0" ] && rm -f "$GADGET/configs/c.1/mass_storage.usb0"
@@ -142,7 +234,6 @@ fn sincronizar_gadget(imagens: &[PathBuf]) -> Result<(), String> {
             rmdir "$GADGET" 2>/dev/null || true
         fi
 
-        # 2. Cria a estrutura do Gadget
         mkdir -p "$GADGET/strings/0x409"
         echo 0x1d6b > "$GADGET/idVendor"
         echo 0x0104 > "$GADGET/idProduct"
@@ -152,14 +243,12 @@ fn sincronizar_gadget(imagens: &[PathBuf]) -> Result<(), String> {
 
         mkdir -p "$GADGET/functions/mass_storage.usb0"
 
-        # 3. Injeta todas as LUNs juntas
         {luns_script}
 
         mkdir -p "$GADGET/configs/c.1/strings/0x409"
         echo "Mass Storage Configuration" > "$GADGET/configs/c.1/strings/0x409/configuration"
         ln -s "$GADGET/functions/mass_storage.usb0" "$GADGET/configs/c.1/mass_storage.usb0"
 
-        # 4. Conecta o dispositivo USB com todas as unidades declaradas
         echo dummy_udc.0 > "$GADGET/UDC"
         "#
     );
@@ -167,323 +256,353 @@ fn sincronizar_gadget(imagens: &[PathBuf]) -> Result<(), String> {
     executar_comando_root(&cmd)
 }
 
-fn desmontar_tudo() -> Result<(), String> {
-    let cmd = r#"
-        GADGET="/sys/kernel/config/usb_gadget/pendrive"
-        if [ -d "$GADGET" ]; then
-            [ -e "$GADGET/UDC" ] && echo "" > "$GADGET/UDC"
-            [ -L "$GADGET/configs/c.1/mass_storage.usb0" ] && rm -f "$GADGET/configs/c.1/mass_storage.usb0"
-            rmdir "$GADGET/functions/mass_storage.usb0/lun."* 2>/dev/null || true
-            rmdir "$GADGET/functions/mass_storage.usb0" 2>/dev/null || true
-            rmdir "$GADGET/configs/c.1/strings/0x409" 2>/dev/null || true
-            rmdir "$GADGET/configs/c.1" 2>/dev/null || true
-            rmdir "$GADGET/strings/0x409" 2>/dev/null || true
-            rmdir "$GADGET" 2>/dev/null || true
-        fi
-    "#;
+// ==========================================
+// Interface Grafica com Iced
+// ==========================================
 
-    executar_comando_root(cmd)
+#[derive(Debug, Clone)]
+enum Message {
+    TamanhoMudou(String),
+    SolicitarCriarImagem,
+    SolicitarAtualizarLista,
+    SolicitarAlternarMontagem(PathBuf),
+    SolicitarDesmontarTudo,
+    OperacaoConcluida(Result<(String, Vec<ImagemInfo>, Vec<PathBuf>), String>),
+    Cancelado,
 }
-
-// ==========================================
-// Interface Gráfica com eframe / egui
-// ==========================================
 
 struct MeuApp {
     status_msg: String,
     is_busy: bool,
+    imagens_locais: Vec<ImagemInfo>,
     imagens_montadas: Vec<PathBuf>,
     tamanho_selecionado: String,
-    tamanhos_disponiveis: Vec<&'static str>,
-    tx: Sender<AppMessage>,
-    rx: Receiver<AppMessage>,
+    tamanhos_disponiveis: Vec<String>,
 }
 
 impl MeuApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let (tx, rx) = unbounded();
+    fn new() -> (Self, Task<Message>) {
         let app = Self {
-            status_msg: "Verificando dispositivos...".to_string(),
+            status_msg: "Escaneando diretorio...".to_string(),
             is_busy: true,
+            imagens_locais: Vec::new(),
             imagens_montadas: Vec::new(),
             tamanho_selecionado: "1G".to_string(),
-            tamanhos_disponiveis: vec!["512M", "1G", "2G", "4G", "8G", "16G", "32G", "64G"],
-            tx,
-            rx,
+            tamanhos_disponiveis: vec![
+                "512M".into(),
+                "1G".into(),
+                "2G".into(),
+                "4G".into(),
+                "8G".into(),
+                "16G".into(),
+                "32G".into(),
+                "64G".into(),
+            ],
         };
 
-        // Verifica o estado inicial ao iniciar o app
-        let tx_init = app.tx.clone();
-        let ctx = cc.egui_ctx.clone();
-        thread::spawn(move || {
-            let detectadas = detectar_imagens_montadas();
-            let total = detectadas.len();
-            tx_init.send(AppMessage::ListUpdated(detectadas)).ok();
-            if total > 0 {
-                tx_init
-                    .send(AppMessage::Status(format!("{total} unidade(s) ativa(s) detectada(s).")))
-                    .ok();
-            } else {
-                tx_init.send(AppMessage::Status("Pronto".to_string())).ok();
-            }
-            ctx.request_repaint();
-        });
+        let task = Task::perform(
+            async {
+                let locais = listar_imagens_locais();
+                let montadas = detectar_imagens_montadas();
+                let msg = format!(
+                    "{} imagem(ns) encontrada(s), {} montada(s)",
+                    locais.len(),
+                    montadas.len()
+                );
+                Ok((msg, locais, montadas))
+            },
+            Message::OperacaoConcluida,
+        );
 
-        app
+        (app, task)
     }
 
-    fn criar_nova_imagem(&self, ctx: egui::Context) {
-        let tx = self.tx.clone();
-        let tamanho = self.tamanho_selecionado.clone();
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::TamanhoMudou(novo_tam) => {
+                self.tamanho_selecionado = novo_tam;
+                Task::none()
+            }
 
-        thread::spawn(move || {
-            let nome_sugerido = format!("pendrive-{tamanho}.img");
-            let dialog = rfd::FileDialog::new()
-                .set_file_name(&nome_sugerido)
-                .add_filter("Imagem de Disco", &["img"]);
+            Message::SolicitarCriarImagem => {
+                self.is_busy = true;
+                let tamanho = self.tamanho_selecionado.clone();
+                let montadas = self.imagens_montadas.clone();
 
-            if let Some(caminho) = dialog.save_file() {
-                tx.send(AppMessage::Status(format!("Criando imagem ({tamanho})..."))).ok();
-                ctx.request_repaint();
+                Task::perform(
+                    async move {
+                        let base_dir = env::current_exe()
+                            .ok()
+                            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+                            .unwrap_or_else(|| PathBuf::from("."));
 
-                match criar_imagem_ext4(&caminho, &tamanho) {
-                    Ok(_) => {
-                        let nome = caminho.file_name().unwrap_or_default().to_string_lossy().to_string();
-                        tx.send(AppMessage::Status(format!("Imagem '{nome}' criada com sucesso!"))).ok();
+                        let nome_sugerido = format!("pendrive-{tamanho}.img");
+                        let file_opt = rfd::AsyncFileDialog::new()
+                            .set_directory(&base_dir)
+                            .set_file_name(&nome_sugerido)
+                            .add_filter("Imagem de Disco", &["img"])
+                            .save_file()
+                            .await;
+
+                        if let Some(file) = file_opt {
+                            let caminho = file.path().to_path_buf();
+                            match criar_imagem_ext4(&caminho, &tamanho) {
+                                Ok(_) => {
+                                    let locais = listar_imagens_locais();
+                                    let nome = caminho
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .to_string();
+                                    Ok((
+                                        format!("Imagem '{nome}' criada com sucesso!"),
+                                        locais,
+                                        montadas,
+                                    ))
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            Err("__CANCELED__".to_string())
+                        }
+                    },
+                    |res| match res {
+                        Ok(val) => Message::OperacaoConcluida(Ok(val)),
+                        Err(e) if e == "__CANCELED__" => Message::Cancelado,
+                        Err(e) => Message::OperacaoConcluida(Err(e)),
+                    },
+                )
+            }
+
+            Message::SolicitarAtualizarLista => {
+                self.is_busy = true;
+                Task::perform(
+                    async {
+                        let locais = listar_imagens_locais();
+                        let montadas = detectar_imagens_montadas();
+                        Ok((
+                            format!(
+                                "Lista atualizada: {} no total, {} ativa(s)",
+                                locais.len(),
+                                montadas.len()
+                            ),
+                            locais,
+                            montadas,
+                        ))
+                    },
+                    Message::OperacaoConcluida,
+                )
+            }
+
+            Message::SolicitarAlternarMontagem(caminho) => {
+                self.is_busy = true;
+                let mut nova_montadas = self.imagens_montadas.clone();
+                let canonical_caminho = caminho.canonicalize().unwrap_or(caminho.clone());
+
+                Task::perform(
+                    async move {
+                        let nome = caminho
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+
+                        let msg_retorno = if let Some(pos) = nova_montadas
+                            .iter()
+                            .position(|p| p == &canonical_caminho)
+                        {
+                            nova_montadas.remove(pos);
+                            format!("Desmontado: {nome}")
+                        } else {
+                            nova_montadas.push(canonical_caminho);
+                            format!("Montado: {nome}")
+                        };
+
+                        match sincronizar_gadget(&nova_montadas) {
+                            Ok(_) => {
+                                let locais = listar_imagens_locais();
+                                Ok((msg_retorno, locais, nova_montadas))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    },
+                    Message::OperacaoConcluida,
+                )
+            }
+
+            Message::SolicitarDesmontarTudo => {
+                self.is_busy = true;
+                Task::perform(
+                    async {
+                        match desmontar_tudo() {
+                            Ok(_) => {
+                                let locais = listar_imagens_locais();
+                                Ok((
+                                    "Todas as imagens foram desconectadas!".into(),
+                                    locais,
+                                    Vec::new(),
+                                ))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    },
+                    Message::OperacaoConcluida,
+                )
+            }
+
+            Message::OperacaoConcluida(res) => {
+                self.is_busy = false;
+                match res {
+                    Ok((msg, locais, montadas)) => {
+                        self.status_msg = msg;
+                        self.imagens_locais = locais;
+                        self.imagens_montadas = montadas;
                     }
                     Err(e) => {
-                        tx.send(AppMessage::Error(e)).ok();
+                        self.status_msg = format!("Erro: {e}");
                     }
                 }
-            } else {
-                tx.send(AppMessage::Canceled).ok();
+                Task::none()
             }
-            ctx.request_repaint();
-        });
-    }
 
-    fn adicionar_imagem(&self, ctx: egui::Context) {
-        let tx = self.tx.clone();
-        let mut nova_lista = self.imagens_montadas.clone();
-
-        thread::spawn(move || {
-            let dialog = rfd::FileDialog::new()
-                .add_filter("Imagens de Disco", &["img", "iso", "bin"]);
-
-            if let Some(path) = dialog.pick_file() {
-                let nome = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-                tx.send(AppMessage::Status(format!("Adicionando {nome}..."))).ok();
-                ctx.request_repaint();
-
-                nova_lista.push(path);
-
-                match sincronizar_gadget(&nova_lista) {
-                    Ok(_) => {
-                        tx.send(AppMessage::ListUpdated(nova_lista)).ok();
-                        tx.send(AppMessage::Status(format!("Montado: {nome}"))).ok();
-                    }
-                    Err(e) => {
-                        tx.send(AppMessage::Error(e)).ok();
-                    }
-                }
-            } else {
-                tx.send(AppMessage::Canceled).ok();
-            }
-            ctx.request_repaint();
-        });
-    }
-
-    fn remover_imagem(&self, ctx: egui::Context, index: usize) {
-        let tx = self.tx.clone();
-        let mut nova_lista = self.imagens_montadas.clone();
-
-        thread::spawn(move || {
-            if index < nova_lista.len() {
-                let removido = nova_lista.remove(index);
-                let nome = removido.file_name().unwrap_or_default().to_string_lossy().to_string();
-
-                tx.send(AppMessage::Status(format!("Removendo {nome}..."))).ok();
-                ctx.request_repaint();
-
-                match sincronizar_gadget(&nova_lista) {
-                    Ok(_) => {
-                        tx.send(AppMessage::ListUpdated(nova_lista)).ok();
-                        tx.send(AppMessage::Status(format!("Desmontado: {nome}"))).ok();
-                    }
-                    Err(e) => {
-                        tx.send(AppMessage::Error(e)).ok();
-                    }
-                }
-            }
-            ctx.request_repaint();
-        });
-    }
-
-    fn desmontar_todas(&self, ctx: egui::Context) {
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            tx.send(AppMessage::Status("Desmontando tudo...".into())).ok();
-            ctx.request_repaint();
-
-            match desmontar_tudo() {
-                Ok(_) => {
-                    tx.send(AppMessage::ListUpdated(Vec::new())).ok();
-                    tx.send(AppMessage::Status("Todas as imagens foram desconectadas!".into())).ok();
-                }
-                Err(e) => {
-                    tx.send(AppMessage::Error(e)).ok();
-                }
-            }
-            ctx.request_repaint();
-        });
-    }
-}
-
-impl eframe::App for MeuApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                AppMessage::Status(s) => {
-                    self.status_msg = s;
-                    self.is_busy = false;
-                }
-                AppMessage::Error(e) => {
-                    self.status_msg = format!("Erro: {e}");
-                    self.is_busy = false;
-                }
-                AppMessage::ListUpdated(nova_lista) => {
-                    self.imagens_montadas = nova_lista;
-                    self.is_busy = false;
-                }
-                AppMessage::Canceled => {
-                    self.is_busy = false;
-                }
+            Message::Cancelado => {
+                self.is_busy = false;
+                Task::none()
             }
         }
+    }
 
-        ui.vertical_centered(|ui| {
-            // Seção de Criação de Imagens
-            ui.group(|ui| {
-                ui.label(egui::RichText::new("Criar novo Pendrive").strong());
-                ui.add_space(4.0);
+    fn view(&self) -> Element<'_, Message> {
+        // Secao: Criar Novo Pendrive
+        let combo_tamanho = pick_list(
+            self.tamanhos_disponiveis.as_slice(),
+            Some(&self.tamanho_selecionado),
+            |val| Message::TamanhoMudou(val.clone()),
+        );
 
-                ui.add_enabled_ui(!self.is_busy, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        ui.label("Tamanho:");
-                        egui::ComboBox::from_id_salt("combo_tamanho")
-                            .selected_text(&self.tamanho_selecionado)
-                            .show_ui(ui, |ui| {
-                                for tam in &self.tamanhos_disponiveis {
-                                    ui.selectable_value(&mut self.tamanho_selecionado, tam.to_string(), *tam);
-                                }
-                            });
+        let btn_criar = button(text("Criar")).on_press_maybe(
+            (!self.is_busy).then_some(Message::SolicitarCriarImagem),
+        );
 
-                        if ui.button("💾 Criar").clicked() {
-                            self.is_busy = true;
-                            self.criar_nova_imagem(ui.ctx().clone());
-                        }
-                    });
-                });
-            });
+        let linha_criacao = row![text("Tamanho:"), combo_tamanho, btn_criar]
+            .spacing(8)
+            .align_y(Alignment::Center);
 
-            ui.add_space(8.0);
+        let bloco_criacao = container(
+            column![text("Criar novo Pendrive").size(14), linha_criacao]
+                .spacing(6)
+                .align_x(Alignment::Center),
+        )
+        .padding(6);
 
-            // Seção de Ações das Imagens
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
+        // Secao: Acoes Globais (Recarregar / Desmontar Tudo)
+        let btn_recarregar = button(text("Atualizar")).on_press_maybe(
+            (!self.is_busy).then_some(Message::SolicitarAtualizarLista),
+        );
 
-                ui.add_enabled_ui(!self.is_busy, |ui| {
-                    if ui.button("➕ Adicionar Imagem").clicked() {
-                        self.is_busy = true;
-                        self.adicionar_imagem(ui.ctx().clone());
-                    }
-                });
+        let pode_desmontar = !self.is_busy && !self.imagens_montadas.is_empty();
+        let btn_desmontar_tudo = button(text("Desmontar Tudo"))
+            .style(button::danger)
+            .on_press_maybe(pode_desmontar.then_some(Message::SolicitarDesmontarTudo));
 
-                // Botão "Desmontar Tudo" sempre visível
-                let pode_desmontar = !self.is_busy && !self.imagens_montadas.is_empty();
-                ui.add_enabled_ui(pode_desmontar, |ui| {
-                    if ui.button("⏏ Desmontar Tudo").clicked() {
-                        self.is_busy = true;
-                        self.desmontar_todas(ui.ctx().clone());
-                    }
-                });
-            });
+        let linha_acoes = row![btn_recarregar, btn_desmontar_tudo]
+            .spacing(10)
+            .align_y(Alignment::Center);
 
-            ui.add_space(8.0);
-            ui.separator();
+        // Secao: Lista de Imagens da Pasta
+        let titulo_lista = text(format!(
+            "Imagens Locais ({}/{})",
+            self.imagens_montadas.len(),
+            self.imagens_locais.len()
+        ))
+        .size(14);
 
-            ui.label(egui::RichText::new(format!("Unidades Ativas ({})", self.imagens_montadas.len())).strong());
+        let lista_conteudo: Element<'_, Message> = if self.imagens_locais.is_empty() {
+            text("Nenhum arquivo .img / .iso na pasta").size(13).into()
+        } else {
+            let mut col_itens = column![].spacing(6);
 
-            let mut remove_index = None;
+            for img in &self.imagens_locais {
+                let esta_montada = self.imagens_montadas.contains(&img.caminho);
 
-            egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
-                if self.imagens_montadas.is_empty() {
-                    ui.label(egui::RichText::new("Nenhuma imagem montada").italics().color(egui::Color32::GRAY));
+                let nome_curto = truncar_nome(&img.nome, 16);
+                let descricao_tamanho = format!("({} / {})", img.tamanho_real, img.tamanho_virtual);
+
+                let btn_acao = if esta_montada {
+                    button(text("Desmontar").size(11))
+                        .padding([3, 6])
+                        .style(button::danger)
+                        .on_press_maybe(
+                            (!self.is_busy)
+                                .then_some(Message::SolicitarAlternarMontagem(img.caminho.clone())),
+                        )
                 } else {
-                    for (i, img) in self.imagens_montadas.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.add_space(10.0);
+                    button(text("Montar").size(11))
+                        .padding([3, 6])
+                        .style(button::success)
+                        .on_press_maybe(
+                            (!self.is_busy)
+                                .then_some(Message::SolicitarAlternarMontagem(img.caminho.clone())),
+                        )
+                };
 
-                            ui.add_enabled_ui(!self.is_busy, |ui| {
-                                if ui.small_button("❌").on_hover_text("Desmontar esta unidade").clicked() {
-                                    remove_index = Some(i);
-                                }
-                            });
+                let info_texto = column![
+                    text(nome_curto).size(13),
+                    text(descricao_tamanho).size(10),
+                ]
+                .spacing(1);
 
-                            let nome_completo = img.file_name().unwrap_or_default().to_string_lossy();
-                            let nome_curto = truncar_nome(&nome_completo, 25);
-                            ui.label(format!("DRIVE {i}: {nome_curto}"))
-                                .on_hover_text(img.to_string_lossy());
-                        });
-                    }
-                }
-            });
+                let item_row = row![
+                    info_texto,
+                    horizontal_space(),
+                    btn_acao,
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
 
-            if let Some(i) = remove_index {
-                self.is_busy = true;
-                self.remover_imagem(ui.ctx().clone(), i);
+                col_itens = col_itens.push(item_row);
             }
 
-            ui.separator();
-            ui.add_space(4.0);
+            scrollable(col_itens)
+                .height(Length::Fixed(150.0))
+                .into()
+        };
 
-            let cor_texto = if self.status_msg.starts_with("Erro") {
-                egui::Color32::LIGHT_RED
-            } else {
-                egui::Color32::GRAY
-            };
+        // Status & Indicador de Busy
+        let status_label = if self.is_busy {
+            text(format!("Processando: {}", self.status_msg)).size(12)
+        } else {
+            text(&self.status_msg).size(12)
+        };
 
-            ui.label(egui::RichText::new(&self.status_msg).small().color(cor_texto));
+        let conteudo_principal = column![
+            bloco_criacao,
+            linha_acoes,
+            titulo_lista,
+            lista_conteudo,
+            status_label
+        ]
+        .spacing(8)
+        .align_x(Alignment::Center)
+        .width(Length::Fill);
 
-            ui.add_space(5.0);
+        container(conteudo_principal)
+            .padding(10)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .into()
+    }
 
-            if self.is_busy {
-                ui.add_space(4.0);
-                ui.spinner();
-                ui.ctx().request_repaint();
-            }
-        });
-
-        let content_size = ui.min_size();
-        ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(content_size));
+    fn theme(&self) -> Theme {
+        Theme::Dark
     }
 }
 
-fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Glow,
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([280.0, 250.0])
-            .with_max_inner_size([280.0, 250.0])
-            .with_resizable(false),
-        ..Default::default()
-        
-    };
-
-    eframe::run_native(
-        "Pendrive Virtual",
-        options,
-        Box::new(|cc| Ok(Box::new(MeuApp::new(cc)))),
-    )
+fn main() -> iced::Result {
+    iced::application("Pendrive Virtual", MeuApp::update, MeuApp::view)
+        .theme(MeuApp::theme)
+        .window_size(Size::new(360.0, 370.0))
+        .resizable(false)
+        .run_with(MeuApp::new)
 }
