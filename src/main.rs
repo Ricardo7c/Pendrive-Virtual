@@ -15,6 +15,8 @@ use std::{
     sync::{mpsc, Arc, Mutex},
 };
 
+const MAX_SLOTS: usize = 8;
+
 // ==========================================
 // Sessão Root Persistente (Worker em Background)
 // ==========================================
@@ -151,6 +153,7 @@ struct ImagemMontada {
     caminho: PathBuf,
     read_only: bool,
     cdrom: bool,
+    slot: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -240,46 +243,38 @@ fn criar_imagem(
 
 fn detectar_imagens_montadas() -> Vec<ImagemMontada> {
     let mut imagens = Vec::new();
-    let funcs_path = Path::new("/sys/kernel/config/usb_gadget/pendrive/functions/mass_storage.usb0");
+    let gadget_base = Path::new("/sys/kernel/config/usb_gadget");
 
-    if funcs_path.exists() {
-        if let Ok(entries) = fs::read_dir(funcs_path) {
-            let mut luns: Vec<_> = entries
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_name().to_string_lossy().starts_with("lun."))
-                .collect();
+    if let Ok(entries) = fs::read_dir(gadget_base) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(slot_str) = name.strip_prefix("pendrive_") {
+                if let Ok(slot) = slot_str.parse::<usize>() {
+                    let lun_path = entry.path().join("functions/mass_storage.usb0/lun.0");
+                    let file_path = lun_path.join("file");
+                    let ro_path = lun_path.join("ro");
+                    let cdrom_path = lun_path.join("cdrom");
 
-            luns.sort_by_key(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .trim_start_matches("lun.")
-                    .parse::<usize>()
-                    .unwrap_or(0)
-            });
+                    if let Ok(content) = fs::read_to_string(file_path) {
+                        let img_path_str = content.trim();
+                        if !img_path_str.is_empty() {
+                            let path = PathBuf::from(img_path_str);
+                            if path.exists() {
+                                let ro = fs::read_to_string(ro_path)
+                                    .map(|v| v.trim() == "1")
+                                    .unwrap_or(false);
+                                let cdrom = fs::read_to_string(cdrom_path)
+                                    .map(|v| v.trim() == "1")
+                                    .unwrap_or(false);
 
-            for lun in luns {
-                let file_path = lun.path().join("file");
-                let ro_path = lun.path().join("ro");
-                let cdrom_path = lun.path().join("cdrom");
-
-                if let Ok(content) = fs::read_to_string(file_path) {
-                    let img_path_str = content.trim();
-                    if !img_path_str.is_empty() {
-                        let path = PathBuf::from(img_path_str);
-                        if path.exists() {
-                            let ro = fs::read_to_string(ro_path)
-                                .map(|v| v.trim() == "1")
-                                .unwrap_or(false);
-                            let cdrom = fs::read_to_string(cdrom_path)
-                                .map(|v| v.trim() == "1")
-                                .unwrap_or(false);
-
-                            let canonical = path.canonicalize().unwrap_or(path);
-                            imagens.push(ImagemMontada {
-                                caminho: canonical,
-                                read_only: ro,
-                                cdrom,
-                            });
+                                let canonical = path.canonicalize().unwrap_or(path);
+                                imagens.push(ImagemMontada {
+                                    caminho: canonical,
+                                    read_only: ro,
+                                    cdrom,
+                                    slot,
+                                });
+                            }
                         }
                     }
                 }
@@ -287,6 +282,7 @@ fn detectar_imagens_montadas() -> Vec<ImagemMontada> {
         }
     }
 
+    imagens.sort_by_key(|i| i.slot);
     imagens
 }
 
@@ -341,62 +337,48 @@ fn truncar_nome(nome: &str, max_len: usize) -> String {
     }
 }
 
-fn desmontar_tudo(session: &RootSession) -> Result<(), String> {
-    let cmd = r#"
-        GADGET="/sys/kernel/config/usb_gadget/pendrive"
-        if [ -d "$GADGET" ]; then
-            [ -e "$GADGET/UDC" ] && echo "" > "$GADGET/UDC"
-            [ -L "$GADGET/configs/c.1/mass_storage.usb0" ] && rm -f "$GADGET/configs/c.1/mass_storage.usb0"
-            rmdir "$GADGET/functions/mass_storage.usb0/lun."* 2>/dev/null || true
-            rmdir "$GADGET/functions/mass_storage.usb0" 2>/dev/null || true
-            rmdir "$GADGET/configs/c.1/strings/0x409" 2>/dev/null || true
-            rmdir "$GADGET/configs/c.1" 2>/dev/null || true
-            rmdir "$GADGET/strings/0x409" 2>/dev/null || true
-            rmdir "$GADGET" 2>/dev/null || true
-        fi
-    "#;
-
-    session.executar(cmd)
-}
-
-fn sincronizar_gadget(
-    session: &RootSession,
-    imagens: &[ImagemMontada],
-    config: &ConfigUsb,
-) -> Result<(), String> {
-    if imagens.is_empty() {
-        return desmontar_tudo(session);
-    }
-
-    let mut luns_script = String::new();
-    for (i, img) in imagens.iter().enumerate() {
-        let canonical = img
-            .caminho
-            .canonicalize()
-            .map_err(|e| format!("Erro no arquivo '{}': {e}", img.caminho.display()))?;
-        let path = canonical.to_string_lossy();
-        let ro = if img.read_only { "1" } else { "0" };
-        let cd = if img.cdrom { "1" } else { "0" };
-
-        luns_script.push_str(&format!(
-            r#"
-            mkdir -p "$GADGET/functions/mass_storage.usb0/lun.{i}"
-            echo {ro} > "$GADGET/functions/mass_storage.usb0/lun.{i}/ro"
-            echo {cd} > "$GADGET/functions/mass_storage.usb0/lun.{i}/cdrom"
-            echo 1 > "$GADGET/functions/mass_storage.usb0/lun.{i}/removable"
-            echo "{path}" > "$GADGET/functions/mass_storage.usb0/lun.{i}/file"
-            "#
-        ));
-    }
-
+fn garantir_dummy_hcd(session: &RootSession) -> Result<(), String> {
     let cmd = format!(
         r#"
-        modprobe dummy_hcd && modprobe libcomposite || exit 1
+        if [ ! -e "/sys/class/udc/dummy_udc.{}" ]; then
+            modprobe -r dummy_hcd 2>/dev/null || true
+            modprobe dummy_hcd num={MAX_SLOTS} || exit 1
+        fi
+        modprobe libcomposite || exit 1
         if ! mountpoint -q /sys/kernel/config; then
             mount -t configfs none /sys/kernel/config
         fi
+        "#,
+        MAX_SLOTS - 1
+    );
+    session.executar(&cmd)
+}
 
-        GADGET="/sys/kernel/config/usb_gadget/pendrive"
+fn montar_dispositivo_individual(
+    session: &RootSession,
+    img: &ImagemMontada,
+    config: &ConfigUsb,
+) -> Result<(), String> {
+    garantir_dummy_hcd(session)?;
+
+    let canonical = img
+        .caminho
+        .canonicalize()
+        .map_err(|e| format!("Erro no arquivo '{}': {e}", img.caminho.display()))?;
+    let path = canonical.to_string_lossy();
+    let ro = if img.read_only { "1" } else { "0" };
+    let cd = if img.cdrom { "1" } else { "0" };
+    let slot = img.slot;
+
+    let serial_unico = format!("{}-{}", config.serial, slot);
+    let nome_prod = canonical
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+
+    let cmd = format!(
+        r#"
+        GADGET="/sys/kernel/config/usb_gadget/pendrive_{slot}"
 
         if [ -d "$GADGET" ]; then
             [ -e "$GADGET/UDC" ] && echo "" > "$GADGET/UDC"
@@ -412,28 +394,66 @@ fn sincronizar_gadget(
         mkdir -p "$GADGET/strings/0x409"
         echo {vid} > "$GADGET/idVendor"
         echo {pid} > "$GADGET/idProduct"
-        echo {serial} > "$GADGET/strings/0x409/serialnumber"
+        echo "{serial_unico}" > "$GADGET/strings/0x409/serialnumber"
         echo "{mfg}" > "$GADGET/strings/0x409/manufacturer"
-        echo "{prod}" > "$GADGET/strings/0x409/product"
+        echo "{prod} ({nome_prod})" > "$GADGET/strings/0x409/product"
 
-        mkdir -p "$GADGET/functions/mass_storage.usb0"
-
-        {luns_script}
+        mkdir -p "$GADGET/functions/mass_storage.usb0/lun.0"
+        echo {ro} > "$GADGET/functions/mass_storage.usb0/lun.0/ro"
+        echo {cd} > "$GADGET/functions/mass_storage.usb0/lun.0/cdrom"
+        echo 1 > "$GADGET/functions/mass_storage.usb0/lun.0/removable"
+        echo "{path}" > "$GADGET/functions/mass_storage.usb0/lun.0/file"
 
         mkdir -p "$GADGET/configs/c.1/strings/0x409"
         echo "Mass Storage Configuration" > "$GADGET/configs/c.1/strings/0x409/configuration"
         ln -s "$GADGET/functions/mass_storage.usb0" "$GADGET/configs/c.1/mass_storage.usb0"
 
-        echo dummy_udc.0 > "$GADGET/UDC"
+        echo "dummy_udc.{slot}" > "$GADGET/UDC"
         "#,
         vid = config.vendor_id,
         pid = config.product_id,
-        serial = config.serial,
         mfg = config.manufacturer,
         prod = config.product,
     );
 
     session.executar(&cmd)
+}
+
+fn desmontar_dispositivo_individual(session: &RootSession, slot: usize) -> Result<(), String> {
+    let cmd = format!(
+        r#"
+        GADGET="/sys/kernel/config/usb_gadget/pendrive_{slot}"
+        if [ -d "$GADGET" ]; then
+            [ -e "$GADGET/UDC" ] && echo "" > "$GADGET/UDC"
+            [ -L "$GADGET/configs/c.1/mass_storage.usb0" ] && rm -f "$GADGET/configs/c.1/mass_storage.usb0"
+            rmdir "$GADGET/functions/mass_storage.usb0/lun."* 2>/dev/null || true
+            rmdir "$GADGET/functions/mass_storage.usb0" 2>/dev/null || true
+            rmdir "$GADGET/configs/c.1/strings/0x409" 2>/dev/null || true
+            rmdir "$GADGET/configs/c.1" 2>/dev/null || true
+            rmdir "$GADGET/strings/0x409" 2>/dev/null || true
+            rmdir "$GADGET" 2>/dev/null || true
+        fi
+        "#
+    );
+    session.executar(&cmd)
+}
+
+fn desmontar_tudo(session: &RootSession) -> Result<(), String> {
+    let cmd = r#"
+        for GADGET in /sys/kernel/config/usb_gadget/pendrive_*; do
+            [ -d "$GADGET" ] || continue
+            [ -e "$GADGET/UDC" ] && echo "" > "$GADGET/UDC"
+            [ -L "$GADGET/configs/c.1/mass_storage.usb0" ] && rm -f "$GADGET/configs/c.1/mass_storage.usb0"
+            rmdir "$GADGET/functions/mass_storage.usb0/lun."* 2>/dev/null || true
+            rmdir "$GADGET/functions/mass_storage.usb0" 2>/dev/null || true
+            rmdir "$GADGET/configs/c.1/strings/0x409" 2>/dev/null || true
+            rmdir "$GADGET/configs/c.1" 2>/dev/null || true
+            rmdir "$GADGET/strings/0x409" 2>/dev/null || true
+            rmdir "$GADGET" 2>/dev/null || true
+        done
+    "#;
+
+    session.executar(cmd)
 }
 
 fn estilo_card_montado(_theme: &Theme) -> container::Style {
@@ -681,29 +701,41 @@ impl MeuApp {
                     async move {
                         let canonical = info.caminho.canonicalize().unwrap_or(info.caminho.clone());
                         let nome = info.nome.clone();
-                        let msg_retorno;
 
                         if let Some(pos) = nova_montadas
                             .iter()
                             .position(|m| m.caminho == canonical)
                         {
+                            let slot = nova_montadas[pos].slot;
+                            desmontar_dispositivo_individual(&session, slot)?;
                             nova_montadas.remove(pos);
-                            msg_retorno = format!("Desmontado: {nome}");
+                            let locais = listar_imagens_locais();
+                            Ok((format!("Desmontado: {nome}"), locais, nova_montadas))
                         } else {
-                            nova_montadas.push(ImagemMontada {
+                            let slot_livre = (0..MAX_SLOTS)
+                                .find(|s| !nova_montadas.iter().any(|m| m.slot == *s))
+                                .ok_or_else(|| {
+                                    format!(
+                                        "Limite de {MAX_SLOTS} dispositivos simultaneos atingido."
+                                    )
+                                })?;
+
+                            let novo = ImagemMontada {
                                 caminho: canonical,
                                 read_only: info.read_only,
                                 cdrom: info.cdrom,
-                            });
-                            msg_retorno = format!("Montado: {nome}");
-                        }
+                                slot: slot_livre,
+                            };
 
-                        match sincronizar_gadget(&session, &nova_montadas, &config) {
-                            Ok(_) => {
-                                let locais = listar_imagens_locais();
-                                Ok((msg_retorno, locais, nova_montadas))
-                            }
-                            Err(e) => Err(e),
+                            montar_dispositivo_individual(&session, &novo, &config)?;
+                            nova_montadas.push(novo);
+                            nova_montadas.sort_by_key(|m| m.slot);
+                            let locais = listar_imagens_locais();
+                            Ok((
+                                format!("Montado: {nome} (porta {slot_livre})"),
+                                locais,
+                                nova_montadas,
+                            ))
                         }
                     },
                     Message::OperacaoConcluida,
@@ -849,7 +881,6 @@ impl MeuApp {
         let otimizacao_sub = if let Some(caminho) = &self.caminho_otimizacao_ativa {
             let caminho_clone = caminho.clone();
             let session = self.session.clone();
-            //let total_bytes = fs::metadata(caminho).map(|m| m.len()).unwrap_or(0);
 
             Subscription::run_with_id(
                 format!("otimizar-{}", caminho.to_string_lossy()),
@@ -937,31 +968,44 @@ impl MeuApp {
         .padding(4);
 
         // Seção: Configurações USB Retráteis
-        let btn_toggle_config = button(text(if self.mostrar_config {
-            "[-] Ocultar Configs USB"
-        } else {
-            "[+] Configs USB (VID/PID)"
-        }).size(11))
+        let btn_toggle_config = button(
+            text(if self.mostrar_config {
+                "[-] Ocultar Configs USB"
+            } else {
+                "[+] Configs USB (VID/PID)"
+            })
+            .size(11),
+        )
         .padding([2, 6])
         .on_press(Message::AlternarPainelConfig);
 
         let painel_config: Element<'_, Message> = if self.mostrar_config {
             let row1 = row![
                 text("VID:").size(11),
-                text_input("", &self.config_usb.vendor_id).on_input(Message::VidMudou).width(Length::Fixed(65.0)),
+                text_input("", &self.config_usb.vendor_id)
+                    .on_input(Message::VidMudou)
+                    .width(Length::Fixed(65.0)),
                 text("PID:").size(11),
-                text_input("", &self.config_usb.product_id).on_input(Message::PidMudou).width(Length::Fixed(65.0)),
+                text_input("", &self.config_usb.product_id)
+                    .on_input(Message::PidMudou)
+                    .width(Length::Fixed(65.0)),
                 text("Serial:").size(11),
-                text_input("", &self.config_usb.serial).on_input(Message::SerialMudou).width(Length::Fixed(90.0)),
+                text_input("", &self.config_usb.serial)
+                    .on_input(Message::SerialMudou)
+                    .width(Length::Fixed(90.0)),
             ]
             .spacing(4)
             .align_y(Alignment::Center);
 
             let row2 = row![
                 text("Mfg:").size(11),
-                text_input("", &self.config_usb.manufacturer).on_input(Message::MfgMudou).width(Length::Fixed(120.0)),
+                text_input("", &self.config_usb.manufacturer)
+                    .on_input(Message::MfgMudou)
+                    .width(Length::Fixed(120.0)),
                 text("Prod:").size(11),
-                text_input("", &self.config_usb.product).on_input(Message::ProdMudou).width(Length::Fixed(120.0)),
+                text_input("", &self.config_usb.product)
+                    .on_input(Message::ProdMudou)
+                    .width(Length::Fixed(120.0)),
             ]
             .spacing(4)
             .align_y(Alignment::Center);
@@ -984,9 +1028,14 @@ impl MeuApp {
             .style(button::danger)
             .on_press_maybe(pode_desmontar.then_some(Message::SolicitarDesmontarTudo));
 
-        let linha_acoes = row![btn_recarregar, btn_desmontar_tudo, horizontal_space(), btn_toggle_config]
-            .spacing(8)
-            .align_y(Alignment::Center);
+        let linha_acoes = row![
+            btn_recarregar,
+            btn_desmontar_tudo,
+            horizontal_space(),
+            btn_toggle_config
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
 
         // Seção: Cards de Imagens
         let titulo_lista = text(format!(
@@ -1005,10 +1054,18 @@ impl MeuApp {
             let mut col_cards = column![].spacing(8);
 
             for (i, img) in self.imagens_locais.iter().enumerate() {
-                let esta_montada = self.imagens_montadas.iter().any(|m| m.caminho == img.caminho);
+                let montada_opt = self
+                    .imagens_montadas
+                    .iter()
+                    .find(|m| m.caminho == img.caminho);
+                let esta_montada = montada_opt.is_some();
 
                 let nome_curto = truncar_nome(&img.nome, 26);
-                let tag_status = if esta_montada { "[MONTADO]" } else { "[DISPONIVEL]" };
+                let tag_status = if let Some(m) = montada_opt {
+                    format!("[MONTADO - USB {}]", m.slot)
+                } else {
+                    "[DISPONIVEL]".to_string()
+                };
 
                 let topo_card = row![
                     text(nome_curto).size(13),
@@ -1017,33 +1074,45 @@ impl MeuApp {
                 ]
                 .align_y(Alignment::Center);
 
-                let chk_ro = checkbox("RO", img.read_only)
-                    .size(12)
-                    .on_toggle_maybe((!esta_montada && !self.is_busy).then_some(move |val| Message::ToggleRo(i, val)));
+                let chk_ro = checkbox("RO", img.read_only).size(12).on_toggle_maybe(
+                    (!esta_montada && !self.is_busy)
+                        .then_some(move |val| Message::ToggleRo(i, val)),
+                );
 
-                let chk_cd = checkbox("CD", img.cdrom)
-                    .size(12)
-                    .on_toggle_maybe((!esta_montada && !self.is_busy).then_some(move |val| Message::ToggleCdrom(i, val)));
+                let chk_cd = checkbox("CD", img.cdrom).size(12).on_toggle_maybe(
+                    (!esta_montada && !self.is_busy)
+                        .then_some(move |val| Message::ToggleCdrom(i, val)),
+                );
 
                 let btn_otimizar = button(text("Otimizar").size(10))
                     .padding([2, 5])
-                    .on_press_maybe((!esta_montada && !self.is_busy).then_some(Message::SolicitarOtimizar(img.caminho.clone())));
+                    .on_press_maybe(
+                        (!esta_montada && !self.is_busy)
+                            .then_some(Message::SolicitarOtimizar(img.caminho.clone())),
+                    );
 
                 let btn_excluir = button(text("Excluir").size(10))
                     .padding([2, 5])
                     .style(button::danger)
-                    .on_press_maybe((!esta_montada && !self.is_busy).then_some(Message::SolicitarConfirmarExclusao(img.caminho.clone())));
+                    .on_press_maybe(
+                        (!esta_montada && !self.is_busy)
+                            .then_some(Message::SolicitarConfirmarExclusao(img.caminho.clone())),
+                    );
 
                 let btn_acao = if esta_montada {
                     button(text("Desmontar").size(11))
                         .padding([3, 10])
                         .style(button::danger)
-                        .on_press_maybe((!self.is_busy).then_some(Message::SolicitarAlternarMontagem(i)))
+                        .on_press_maybe(
+                            (!self.is_busy).then_some(Message::SolicitarAlternarMontagem(i)),
+                        )
                 } else {
                     button(text("Montar").size(11))
                         .padding([3, 10])
                         .style(button::success)
-                        .on_press_maybe((!self.is_busy).then_some(Message::SolicitarAlternarMontagem(i)))
+                        .on_press_maybe(
+                            (!self.is_busy).then_some(Message::SolicitarAlternarMontagem(i)),
+                        )
                 };
 
                 let rodape_card = row![
@@ -1064,15 +1133,9 @@ impl MeuApp {
                     container::bordered_box
                 };
 
-                let card = container(
-                    column![
-                        topo_card,
-                        rodape_card,
-                    ]
-                    .spacing(6)
-                )
-                .padding(8)
-                .style(estilo_card);
+                let card = container(column![topo_card, rodape_card].spacing(6))
+                    .padding(8)
+                    .style(estilo_card);
 
                 col_cards = col_cards.push(card);
             }
@@ -1130,7 +1193,10 @@ impl MeuApp {
             let card_modal = container(
                 column![
                     text("Confirmar Exclusao").size(14),
-                    text(format!("Deseja apagar permanentemente o arquivo '{nome}'?")).size(11),
+                    text(format!(
+                        "Deseja apagar permanentemente o arquivo '{nome}'?"
+                    ))
+                    .size(11),
                     row![
                         button(text("Cancelar").size(11))
                             .padding([3, 8])
